@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>ブラウザ性能ベンチマーク(入力式)</title>
+<style>
+  body {
+    font-family: sans-serif;
+    background: #111;
+    color: #eee;
+    padding: 40px;
+    max-width: 700px;
+    margin: auto;
+  }
+  h1 { text-align: center; }
+  .controls {
+    background: #1b1b1b;
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 20px;
+  }
+  .controls label {
+    display: block;
+    margin: 14px 0 4px;
+  }
+  .controls input[type="number"] {
+    width: 100%;
+    box-sizing: border-box;
+    font-size: 16px;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid #444;
+    background: #0d0d0d;
+    color: #eee;
+  }
+  .hint { color: #777; font-size: 12px; margin-top: 2px; }
+  button {
+    font-size: 18px;
+    padding: 14px 28px;
+    border: none;
+    border-radius: 8px;
+    background: #2a9d8f;
+    color: white;
+    cursor: pointer;
+    display: block;
+    margin: 20px auto;
+  }
+  button:disabled {
+    background: #555;
+    cursor: not-allowed;
+  }
+  .result {
+    background: #1b1b1b;
+    border-radius: 8px;
+    padding: 16px;
+    margin-top: 12px;
+    border-left: 4px solid #2a9d8f;
+  }
+  .result h3 { margin: 0 0 4px; color: #2a9d8f; }
+  .score { font-size: 24px; font-weight: bold; }
+  .tag {
+    display: inline-block;
+    background: #333;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    color: #aaa;
+    margin-bottom: 10px;
+  }
+  #progress {
+    text-align: center;
+    color: #aaa;
+    margin-top: 10px;
+  }
+</style>
+</head>
+<body>
+
+<h1>ブラウザ性能ベンチマーク</h1>
+<p style="text-align:center;color:#aaa;">数値を入力して負荷を調整し、スコアの変化を比較できます。</p>
+
+<div class="controls">
+  <label>テスト時間(各項目・秒)</label>
+  <input type="number" id="dur" value="2" min="1" max="30" step="1">
+  <div class="hint">各テストをこの秒数だけ実行します(目安:1〜10秒)</div>
+
+  <label>負荷倍率(並列ワーカー数の倍率)</label>
+  <input type="number" id="mult" value="1" min="1" max="20" step="1">
+  <div class="hint">論理コア数(このPCでは<span id="coreInfo"></span>)× この倍率の数だけ並列実行します</div>
+
+  <label>Canvas描画の負荷(1フレームあたりの図形数)</label>
+  <input type="number" id="shapes" value="200" min="50" max="20000" step="50">
+  <div class="hint">多いほど描画負荷が上がります(目安:200〜2000)</div>
+
+  <label>メモリテストの配列サイズ(要素数)</label>
+  <input type="number" id="memsize" value="5000000" min="100000" max="100000000" step="100000">
+  <div class="hint">多いほどメモリ使用量と処理時間が増えます(目安:500万〜2000万)</div>
+</div>
+
+<button id="runBtn" onclick="runAll()">この設定でベンチマーク実行</button>
+<div id="progress"></div>
+<div id="results"></div>
+
+<script>
+const coreCount = navigator.hardwareConcurrency || 1;
+document.getElementById('coreInfo').textContent = coreCount;
+
+function log(msg) {
+  document.getElementById('progress').textContent = msg;
+}
+
+function addResult(title, scoreText, detail, tag) {
+  const div = document.createElement('div');
+  div.className = 'result';
+  div.innerHTML = `<span class="tag">${tag}</span><h3>${title}</h3><div class="score">${scoreText}</div><div>${detail}</div>`;
+  document.getElementById('results').prepend(div);
+}
+
+function singleThreadTest(durationMs) {
+  return new Promise(resolve => {
+    setTimeout(() => {
+      const start = performance.now();
+      let count = 0, num = 2;
+      while (performance.now() - start < durationMs) {
+        let isPrime = true;
+        for (let i = 2; i * i <= num; i++) { if (num % i === 0) { isPrime = false; break; } }
+        if (isPrime) count++;
+        num++;
+      }
+      resolve(count);
+    }, 50);
+  });
+}
+
+function workerTask() {
+  self.onmessage = function(e) {
+    const durationMs = e.data;
+    const start = performance.now();
+    let count = 0, num = 2;
+    while (performance.now() - start < durationMs) {
+      let isPrime = true;
+      for (let i = 2; i * i <= num; i++) { if (num % i === 0) { isPrime = false; break; } }
+      if (isPrime) count++;
+      num++;
+    }
+    self.postMessage(count);
+  };
+}
+
+function multiThreadTest(durationMs, workers) {
+  const blob = new Blob(['(' + workerTask.toString() + ')()'], { type: 'application/javascript' });
+  const url = URL.createObjectURL(blob);
+  const promises = [];
+  const workerList = [];
+  for (let i = 0; i < workers; i++) {
+    const w = new Worker(url);
+    workerList.push(w);
+    promises.push(new Promise(resolve => {
+      w.onmessage = e => resolve(e.data);
+      w.postMessage(durationMs);
+    }));
+  }
+  return Promise.all(promises).then(results => {
+    workerList.forEach(w => w.terminate());
+    URL.revokeObjectURL(url);
+    return results.reduce((a, b) => a + b, 0);
+  });
+}
+
+function memoryTest(size) {
+  const start = performance.now();
+  const arr = new Float64Array(size);
+  for (let i = 0; i < size; i++) arr[i] = Math.sin(i);
+  let sum = 0;
+  for (let i = 0; i < size; i++) sum += arr[i] * 2;
+  const time = performance.now() - start;
+  return { time, size };
+}
+
+function canvasTest(durationMs, shapesPerFrame) {
+  return new Promise(resolve => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 400; canvas.height = 300;
+    const ctx = canvas.getContext('2d');
+    let frames = 0;
+    const start = performance.now();
+    function draw() {
+      ctx.clearRect(0, 0, 400, 300);
+      for (let i = 0; i < shapesPerFrame; i++) {
+        ctx.fillStyle = `hsl(${(frames + i) % 360},80%,50%)`;
+        ctx.beginPath();
+        ctx.arc(Math.random()*400, Math.random()*300, 10, 0, Math.PI*2);
+        ctx.fill();
+      }
+      frames++;
+      if (performance.now() - start < durationMs) requestAnimationFrame(draw);
+      else resolve(frames);
+    }
+    requestAnimationFrame(draw);
+  });
+}
+
+async function runAll() {
+  const durationMs = Math.max(1, parseInt(document.getElementById('dur').value) || 2) * 1000;
+  const mult = Math.max(1, parseInt(document.getElementById('mult').value) || 1);
+  const shapes = Math.max(1, parseInt(document.getElementById('shapes').value) || 200);
+  const memSize = Math.max(1000, parseInt(document.getElementById('memsize').value) || 5000000);
+  const workers = coreCount * mult;
+  const tag = `${durationMs/1000}秒 / ワーカー${workers} / 図形${shapes} / 要素${memSize.toLocaleString()}`;
+
+  document.getElementById('runBtn').disabled = true;
+
+  log('シングルスレッドCPUテスト中...');
+  const single = await singleThreadTest(durationMs);
+  addResult('シングルスレッドCPU', single + ' 回', '素数計算回数(多いほど高性能)', tag);
+
+  log(`マルチスレッドCPUテスト中...(${workers}並列)`);
+  const multi = await multiThreadTest(durationMs, workers);
+  addResult('マルチスレッドCPU', multi + ' 回', `論理コア${coreCount} × 倍率${mult} = ${workers}並列`, tag);
+
+  log('メモリ/演算テスト中...');
+  const mem = memoryTest(memSize);
+  addResult('メモリ・配列演算', mem.time.toFixed(1) + ' ms', mem.size.toLocaleString() + '要素を生成+演算', tag);
+
+  log('描画性能テスト中...');
+  const frames = await canvasTest(durationMs, shapes);
+  addResult('Canvas描画性能', (frames / (durationMs/1000)).toFixed(1) + ' FPS相当', '図形' + shapes + '個/フレームで描画', tag);
+
+  log('完了。数値を変えてもう一度実行すると下に結果が追加されます。');
+  document.getElementById('runBtn').disabled = false;
+}
+</script>
+
+</body>
+</html>
